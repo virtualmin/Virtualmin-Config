@@ -119,10 +119,6 @@ sub actions {
     # Force use of PCI-compliant SSL ciphers (Intermediate level)
     apache::save_directive("SSLProtocol", ["-all +TLSv1.2 +TLSv1.3"],
       $conf, $conf);
-    apache::save_directive(
-      "SSLOpenSSLConfCmd", [ "Curves X25519:prime256v1:secp384r1" ],
-      $conf, $conf
-    );
     my $SSLCipherSuite = "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-".
                          "SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-".
                          "GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-".
