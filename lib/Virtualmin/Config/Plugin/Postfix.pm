@@ -124,6 +124,12 @@ sub actions {
       postfix::set_current_value("smtp_host_lookup",       "dns",    1);
     }
 
+    # Let OpenSSL choose key exchange groups, where Postfix allows empty lists
+    if (compare_version_numbers($postfix::postfix_version, "3.9.2") >= 0) {
+      postfix::set_current_value("tls_eecdh_auto_curves", "", 1);
+      postfix::set_current_value("tls_ffdhe_auto_groups", "", 1);
+    }
+
     # Turn off limit on mailbox size
     postfix::set_current_value("mailbox_size_limit", "0");
 
