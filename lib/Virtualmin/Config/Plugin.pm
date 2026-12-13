@@ -83,9 +83,11 @@ sub spin {
   spinner("auto_start");
 }
 
+# Record the result for bundle monitoring and update the progress indicator.
 sub done {
   my $self = shift;
   my $res  = shift;
+  $self->{configured} = $res == 1;
   spinner('auto_done');
   if ($res == 1) {
 

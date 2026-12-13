@@ -55,16 +55,21 @@ sub run {
   @plugins = $self->_order_plugins(@plugins);
   my $total = scalar @plugins;
   $log->info("Total plugins to be run: $total");
+  my %configured;
   for (@plugins) {
     my $pkg = "Virtualmin::Config::Plugin::$_";
     load $pkg || die "Loading Plugin failed: $_";
     my $plugin = $pkg->new(total => $total, bundle => $self->{bundle},
                            log => $self->{log});
     $plugin->actions();
+    $configured{$plugin->name()} = $plugin if $plugin->{configured};
     if ($self->{test} && $plugin->can('tests')) {
       $plugin->tests();
     }
   }
+  # Additional plugins can configure services outside the standard bundle.
+  $configured{Webmin}->configure_status(\%configured)
+    if $self->{bundle} && $configured{Webmin};
   return 1;
 }
 
@@ -125,18 +130,13 @@ sub _gather_plugins {
   }
   @plugins = _flat(@plugins);
 
-  # Check for excluded plugins
-  my @noplugins = _flat($self->{'exclude'});
-  if (@noplugins) {
-    @plugins
-      = grep { my $noplugin = $_; !grep(/^$noplugin$/, @noplugins) } @plugins;
-  }
-
-  # Check for included plugins
-  foreach my $iplugin (_flat($self->{'include'})) {
-    push(@plugins, $iplugin) unless grep(/^$iplugin$/, @plugins);
-  }
-  return @plugins;
+  # Command-line names are case insensitive. Explicit includes take precedence.
+  my %excluded = map { lc($_) => 1 } _flat($self->{exclude});
+  @plugins = grep { !$excluded{lc($_)} } @plugins;
+  my @include = _flat($self->{include});
+  return @plugins unless @include;
+  my %names = map { lc($_) => $_ } $self->list_plugins();
+  return _uniq(@plugins, map { $names{lc($_)} || $_ } @include);
 }
 
 # Take the gathered list of plugins and sort them to resolve deps

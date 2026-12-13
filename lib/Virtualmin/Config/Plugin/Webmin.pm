@@ -3,6 +3,8 @@ use strict;
 use warnings;
 no warnings qw(once);
 use parent 'Virtualmin::Config::Plugin';
+use Fcntl qw(LOCK_EX);
+use File::Temp ();
 
 our $config_directory;
 our (%gconfig, %miniserv);
@@ -18,6 +20,132 @@ sub new {
   return $self;
 }
 
+# Use Webmin's own checks for the services configured by this run.
+sub bundle_monitors {
+  my ($self, $configured) = @_;
+  my %types = (
+    Apache => 'apache', Bind => 'bind8', Dovecot => 'dovecot',
+    Fail2ban => 'fail2ban', Fail2banFirewalld => 'fail2ban',
+    Firewalld => 'firewalld', MySQL => 'mysql', Nginx => 'nginx::nginx',
+    Postfix => 'postfix', PostgreSQL => 'postgresql', ProFTPd => 'proftpd',
+    Usermin => 'usermin', Webmin => 'webmin',
+  );
+  my %monitors;
+  for my $plugin (keys %$configured) {
+    my $type = $types{$plugin} or next;
+    my ($module) = split /::/, $type;
+    next unless foreign_installed($module);
+    $monitors{$module} = { id => $module, type => $type, depends => $module,
+      desc => $status::text{"type_$type"} || $plugin };
+    $monitors{$module}{dashboard_service} = 'virtual-server::usermin'
+      if $module eq 'usermin';
+  }
+
+  # Use bootup-service checks for daemons without a native monitor.
+  foreign_require('init');
+  my @units;
+  push @units, ['saslauthd', 'SASL authentication', 'saslauthd'] if $configured->{SASL};
+  push @units, ['ntpd', 'NTP'] if $configured->{NTP};
+  push @units, ['mailman', 'Mailman'], ['mailman3', 'Mailman 3']
+    if $configured->{Mailman};
+  if ($configured->{ClamAV}) {
+    push @units, map { [$_, 'ClamAV', 'virus'] } qw(clamd@scan clamd clamav-daemon);
+    push @units, ['clamav-freshclam', 'ClamAV database updates'];
+  }
+  # Virtualmin sets up PHP-FPM and, on full bundles, DKIM.
+  if ($configured->{Virtualmin}) {
+    foreign_require('virtual-server');
+    push @units, ['opendkim', 'OpenDKIM']
+      if $self->bundle() !~ /mini/i && $virtual_server::config{dkim_enabled};
+    for my $fpm (virtual_server::list_php_fpm_configs()) {
+      my $unit = $fpm->{init};
+      next if !$unit || $fpm->{err};
+      push @units, [$unit, "PHP-FPM $fpm->{shortversion}", "fpm:$unit"];
+    }
+  }
+  # Only enabled services should be checked after the next reboot.
+  for my $service (@units) {
+    my ($unit, $desc, $feature) = @$service;
+    next unless init::action_status($unit) == 2;
+    # Use full systemd unit names and retain SysV script names on mixed hosts.
+    my $action = init::get_action_mode($unit) eq 'systemd'
+      ? init::action_unit($unit) : $unit;
+    # Webmin uses the ID as both a filename and a raw query value.
+    my $id = "init-$unit";
+    $id =~ s/([^A-Za-z0-9_.@-])/sprintf('~%02X', ord($1))/ge;
+    $monitors{$id} = { id => $id, type => 'init', depends => 'init',
+      action => $action, desc => $desc };
+    $monitors{$id}{dashboard_service} = "virtual-server::$feature" if $feature;
+  }
+  return values %monitors;
+}
+
+# Publish all checks together and preserve existing monitor selections.
+sub seed_status_monitors {
+  my ($self, $configured) = @_;
+  my $dir = $status::services_dir;
+  return if -e $dir;
+
+  # Serialize installers even when Webmin file locking is disabled.
+  my $parent = $status::module_config_directory;
+  open(my $lock, '<', $parent) || die "Cannot open $parent: $!";
+  flock($lock, LOCK_EX) || die "Cannot lock $parent: $!";
+
+  return if -e $dir;
+
+  # A sibling directory keeps the final rename on the same filesystem.
+  my @monitors = $self->bundle_monitors($configured);
+  my $tmp = File::Temp->newdir('services.XXXXXXXX', DIR => $parent);
+  {
+    local $status::services_dir = "$tmp";
+    status::save_service($_) for @monitors;
+  }
+
+  # Webmin may have created its defaults under this lock in the meantime.
+  lock_file($dir) || die "Cannot lock $dir: $!";
+  my $err;
+  if (!-e $dir && !rename($tmp, $dir)) {
+    $err = "$!";
+  }
+  unlock_file($dir);
+  die "Cannot install status monitors in $dir: $err" if defined $err;
+}
+
+# Set up scheduled monitoring after all plugins in an explicit bundle finish.
+sub configure_status {
+  my ($self, $configured) = @_;
+  my $locked_file;
+  eval {
+    local $main::error_must_die = 1;
+    foreign_require('status');
+    $self->seed_status_monitors($configured);
+
+    # The schedule may have changed since Webmin cached the module config.
+    my $config_file = "$status::module_config_directory/config";
+    lock_file($config_file) || die "Cannot lock $config_file: $!";
+    $locked_file = $config_file;
+    %status::config = ();
+    if (-e $config_file) {
+      read_file($config_file, \%status::config) || die "Cannot read $config_file: $!";
+    }
+
+    # Retain the configured schedule and default to a five-minute interval.
+    $status::config{'sched_mode'} = 1;
+    $status::config{'sched_int'}    ||= 5;
+    $status::config{'sched_offset'} ||= 0;
+    save_module_config(\%status::config, 'status');
+    # Crontab may have added header lines since Webmin cached job positions.
+    @cron::cron_jobs_cache = ();
+    status::setup_cron_job();
+  };
+  my $err = $@;
+  unlock_file($locked_file) if $locked_file;
+  if ($err) {
+    $log->error("Error configuring status monitors: $err");
+    error($err);
+  }
+}
+
 # Actions method performs whatever configuration is needed for this
 # plugin. TODO Needs to make a backup so changes can be reverted.
 sub actions {
@@ -27,15 +155,6 @@ sub actions {
 
   $self->spin();
   eval {
-    # Configure status module
-    foreign_require("status");
-    $status::config{'sched_mode'} = 1;
-    $status::config{'sched_int'}    ||= 5;
-    $status::config{'sched_offset'} ||= 0;
-    lock_file("$config_directory/status/config");
-    save_module_config(\%status::config, 'status');
-    unlock_file("$config_directory/status/config");
-    status::setup_cron_job();
     # Disable Webmin upgrades from UI
     save_module_acl( { disallow => 'upgrade' }, 'root', 'webmin' );
     # Update Webmin configuration
