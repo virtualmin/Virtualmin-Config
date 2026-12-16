@@ -46,6 +46,18 @@ like($@, qr/^Unsupported service action 'invalid'/,
   my $setup = Virtualmin::Config::Plugin::Virtualmin->new();
   local *Virtualmin::Config::Plugin::Virtualmin::foreign_require = sub {};
   local $init::init_mode = 'systemd';
+  my $acme = 1;
+  my (%acl, @writes);
+  local $Virtualmin::Config::Plugin::Virtualmin::config_directory = '/etc/webmin';
+  local *Virtualmin::Config::Plugin::Virtualmin::foreign_check = sub { $acme && $_[0] eq 'acme' };
+  local *Virtualmin::Config::Plugin::Virtualmin::lock_file = sub { 1 };
+  local *Virtualmin::Config::Plugin::Virtualmin::unlock_file = sub {};
+  local *Virtualmin::Config::Plugin::Virtualmin::get_module_acl = sub { %acl };
+  local *Virtualmin::Config::Plugin::Virtualmin::save_module_acl = sub {
+    my ($settings, @target) = @_;
+    %acl = %$settings;
+    push @writes, [@target];
+  };
   local *init::is_systemd_service = sub { 0 };
   my (%boot, %active, @changes);
   local *init::action_status = sub { $boot{$_[0]} // 0 };
@@ -70,6 +82,10 @@ like($@, qr/^Unsupported service action 'invalid'/,
       "setup disables and stops only the installed $timer once");
   }
 
+  is_deeply(\%acl, { edit_timer => 0 }, 'hide timer controls on a fresh install');
+  is_deeply(\@writes, [['root', 'acme', 1]], 'update only root once without changing group permissions');
+
+  %acl = (edit_timer => 1, edit_keys => 0);
   my %files = (
     managed => "[renewalparams]\nautorenew = False\n",
     external => "[renewalparams]\nautorenew = True\n",
@@ -85,12 +101,24 @@ like($@, qr/^Unsupported service action 'invalid'/,
     is_deeply(\@changes, [], "keep the timer for a $file renewal file");
   }
 
+  is($acl{edit_timer}, 1, 'keep timer controls when an existing certificate may need Certbot');
+
   %boot = ('certbot.timer' => 1, 'certbot-renew.timer' => 2);
   %active = ('certbot.timer' => 1, 'certbot-renew.timer' => 0);
   @changes = ();
   $setup->disable_certbot_timers('managed');
   is_deeply(\@changes, ['disable certbot-renew.timer', 'stop certbot.timer'],
     'only opted-out certificates remain, so disable boot and stop running timers');
+  is_deeply(\%acl, { edit_timer => 0, edit_keys => 0 }, 'preserve other ACME permissions');
+
+  %acl = ();
+  $acme = 0;
+  $setup->disable_certbot_timers();
+  is_deeply(\%acl, {}, 'skip the ACL on Webmin versions without the ACME module');
+  $acme = 1;
+  $init::init_mode = 'rc';
+  $setup->disable_certbot_timers();
+  is_deeply(\%acl, {}, 'skip the ACL on systems without systemd');
 }
 
 done_testing();

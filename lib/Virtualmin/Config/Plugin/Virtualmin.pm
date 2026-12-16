@@ -54,6 +54,18 @@ sub disable_certbot_timers {
     }
     $self->run_service_action('stop', $timer) if init::status_action($timer) == 1;
   }
+
+  # Hide the timer controls without changing root's other ACME permissions.
+  if (foreign_check('acme')) {
+    my $file = "$config_directory/acme/root.acl";
+    lock_file($file);
+    my %acl = get_module_acl('root', 'acme', 1, 1);
+    if ($acl{'edit_timer'} // 1) {
+      $acl{'edit_timer'} = 0;
+      save_module_acl(\%acl, 'root', 'acme', 1);
+    }
+    unlock_file($file);
+  }
 }
 
 sub actions {
