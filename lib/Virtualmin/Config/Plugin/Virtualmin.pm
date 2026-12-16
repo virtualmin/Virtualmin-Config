@@ -21,6 +21,41 @@ sub new {
   return $self;
 }
 
+# Virtualmin schedules its own renewals. Leave the system timer alone if
+# any existing certificate might still rely on Certbot to renew it.
+sub disable_certbot_timers {
+  my ($self, @renewals) = @_;
+  foreign_require('init');
+  return unless $init::init_mode eq 'systemd';
+
+  # Certbot defaults to automatic renewal when the setting is absent.
+  for my $file (@renewals) {
+    my $conf = read_file_contents($file);
+    return unless defined $conf;
+    my ($in_params, $disabled);
+    for my $line (split /\n/, $conf) {
+      if ($line =~ /^\s*\[(.+)\]/) {
+        $in_params = $1 eq 'renewalparams';
+      }
+      elsif ($in_params && $line =~ /^\s*autorenew\s*=\s*(\S+)/) {
+        $disabled = $1 =~ /^(false|no|off|0)$/i;
+      }
+    }
+    return unless $disabled;
+  }
+
+  # is_systemd_service only lists services, so check the timer units directly.
+  for my $timer (qw(certbot-renew.timer certbot.timer)) {
+    my $status = init::action_status($timer);
+    next unless $status;
+    if ($status == 2) {
+      init::disable_at_boot($timer);
+      die "Could not disable $timer at boot\n" if init::action_status($timer) == 2;
+    }
+    $self->run_service_action('stop', $timer) if init::status_action($timer) == 1;
+  }
+}
+
 sub actions {
   my $self = shift;
 
@@ -218,23 +253,10 @@ sub actions {
       &jailkit::write_jk_init_ini($jk_init_conf);
     }
 
-    # Disable and stop certbot timer
-    if (has_command('certbot')) {
-      foreign_require('init', 'init-lib.pl');
-
-      # Unit name is differnet on different distros
-      my @certbot_units = ('certbot-renew.timer', 'certbot.timer');
-      foreach my $certbot_unit (@certbot_units) {
-        if (init::is_systemd_service($certbot_unit)) {
-          init::disable_at_boot($certbot_unit);
-          $self->run_service_action('stop', $certbot_unit)
-            if (init::status_action($certbot_unit) == 1);
-          if (defined(&init::mask_action)) {
-            init::mask_action($certbot_unit);
-          }
-        }
-      }
-    }
+    $self->disable_certbot_timers(
+      glob('/etc/letsencrypt/renewal/*.conf'),
+      glob('/usr/local/etc/letsencrypt/renewal/*.conf'),
+    );
 
     # Terminal on the new installs
     # is allowed to have colors on
